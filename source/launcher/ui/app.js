@@ -29,15 +29,11 @@ function toast(text, isError) {
   el.classList.toggle("error", !!isError);
   el.classList.add("show");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.remove("show"), isError ? 6000 : 2800);
+  toastTimer = setTimeout(() => el.classList.remove("show"), isError ? Math.max(6000, text.length * 90) : 2800);
 }
 
 function setName(name) {
   $("player-name").textContent = name;
-}
-
-function paintVolume() {
-  volume.style.setProperty("--val", volume.value + "%");
 }
 
 /* play */
@@ -150,9 +146,7 @@ function renderSettings(entries) {
       input.type = "checkbox";
       input.checked = entry.value === "true";
       input.dataset.index = index;
-      const sw = document.createElement("span");
-      sw.className = "switch";
-      toggle.append(input, sw);
+      toggle.append(input);
       row.append(toggle);
     } else {
       const input = document.createElement("input");
@@ -503,7 +497,6 @@ function onHostMessage(message) {
       setName(message.name);
       $("version").textContent = message.version;
       volume.value = message.volume;
-      paintVolume();
       closeOnPlay.checked = message.closeOnPlay;
       language.value = message.language;
       markLanguages(message.installedLanguages);
@@ -514,7 +507,7 @@ function onHostMessage(message) {
         $("files-chip").style.display = "none";
         renderContent();
       }
-      requestAnimationFrame(playIntro);
+      requestAnimationFrame(showPage);
       break;
     case "name":
       setName(message.name);
@@ -735,7 +728,6 @@ $("play-client").addEventListener("click", () => {
 $("play-vanilla").addEventListener("click", () => startLaunch({ action: "play", mode: "vanilla" }));
 
 volume.addEventListener("input", () => {
-  paintVolume();
   send({ action: "volume", value: Number(volume.value), save: false });
 });
 volume.addEventListener("change", () => send({ action: "volume", value: Number(volume.value), save: true }));
@@ -771,16 +763,9 @@ document.addEventListener("contextmenu", (event) => {
   if (!event.target.closest("input")) event.preventDefault();
 });
 
-// the window shows its own splash until the page and the art are loaded, then this intro takes over
-function playIntro() {
-  if (!document.body.classList.contains("booting")) return;
-
-  const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
-  document.body.classList.replace("booting", "opening");
-  setTimeout(() => {
-    document.body.classList.remove("opening");
-    $("splash").remove();
-  }, reduce ? 0 : 1600);
+// the window shows its own splash until the page and the picture are loaded
+function showPage() {
+  document.body.classList.remove("booting");
 }
 
 window.addEventListener("load", () => {
@@ -797,8 +782,7 @@ window.addEventListener("load", () => {
   setTimeout(ready, 1500);
 
   // never stay hidden if the launcher doesn't answer
-  setTimeout(playIntro, 4000);
+  setTimeout(showPage, 4000);
 });
 
-paintVolume();
 renderPlayState();

@@ -804,11 +804,22 @@ namespace content {
             return !cancel;
         }
 
-        // one part into dest (resumed when a piece of it is there), checked against its hash, retried
-        bool download_part(const std::string& base_url, const part& piece, const fs::path& dest, progress_meter& meter,
+        // a file that was written whole, then gone or unreadable
+        std::string antivirus_error(const std::string& path) {
+            return "Your antivirus probably blocked " + path.substr(path.find_last_of('/') + 1) +
+                ". Open Windows Security > Protection history, allow it, then try again.";
+        }
+
+        bool is_antivirus_code(DWORD code) {
+            return code == ERROR_VIRUS_INFECTED || code == ERROR_VIRUS_DELETED || code == ERROR_FILE_NOT_FOUND;
+        }
+
+        // one part of the file name into dest (resumed when a piece of it is there), checked against its hash, retried
+        bool download_part(const std::string& base_url, const part& piece, const std::string& name, const fs::path& dest, progress_meter& meter,
             const std::atomic<bool>& cancel, std::string& error) {
             const uint64_t done_before = meter.done();
             const std::string url = base_url + piece.sha256 + ".bin";
+            bool blocked = false;
 
             for (int attempt = 0; attempt < max_attempts; ++attempt) {
                 if (cancel) {
@@ -827,8 +838,10 @@ namespace content {
                     have = 0;
                 }
 
-                if (have < piece.size) {
+                bool saved = have == piece.size;
+                if (!saved) {
                     meter.set_done(done_before + have);
+                    uint64_t written = 0;
                     std::ofstream out;
                     std::string fetch_error;
                     int status = fetch(url, have, [&](int code) {
@@ -844,10 +857,12 @@ namespace content {
                         return static_cast<bool>(out);
                     }, [&](const char* data, size_t size) {
                         out.write(data, static_cast<std::streamsize>(size));
+                        written += size;
                         meter.add(size);
                         return out.good() && !cancel;
                     }, fetch_error);
                     out.close();
+                    saved = out.good() && have + written == piece.size;
 
                     if (cancel) {
                         error = "Cancelled.";
@@ -863,10 +878,21 @@ namespace content {
                 }
 
                 have = fs::file_size(dest, ec);
-                if (!ec && have == piece.size && hash_whole_file(dest) == piece.sha256) {
+                const std::string sha = ec ? "" : hash_whole_file(dest);
+                if (!ec && have == piece.size && sha == piece.sha256) {
                     meter.set_done(done_before + piece.size);
                     error.clear();
                     return true;
+                }
+
+                if (saved && (ec || have != piece.size || sha.empty())) {
+                    blocked = true;
+                    logger::write(logger::LOG_LEVEL_WARN, logger::LOG_LABEL_UPDATE, "[CONTENT] %s attempt %d: %s was %s after its download, likely by an antivirus",
+                        url.c_str(), attempt + 1, name.c_str(), ec ? "removed" : have != piece.size ? "changed" : "locked");
+                    // a locked one may only be in a scan, it's read again
+                    if (!ec && have != piece.size)
+                        fs::remove(dest, ec);
+                    continue;
                 }
 
                 // a short or corrupt part is fetched again from the start
@@ -875,6 +901,9 @@ namespace content {
                 if (!ec && have >= piece.size)
                     fs::remove(dest, ec);
             }
+
+            if (blocked)
+                error = antivirus_error(name);
             return false;
         }
 
@@ -912,7 +941,8 @@ namespace content {
                         left -= got;
                     }
                     if (left > 0) {
-                        error = "Couldn't read a piece of " + file.path + ".";
+                        std::error_code ec;
+                        error = fs::exists(sources[i].path, ec) ? "Couldn't read a piece of " + file.path + "." : antivirus_error(file.path);
                         return false;
                     }
                 }
@@ -934,7 +964,7 @@ namespace content {
             fs::create_directories(dest.parent_path(), ec);
             if (!MoveFileExW(temp.c_str(), dest.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
                 DWORD code = GetLastError();
-                error = "Couldn't replace " + file.path + ": " + system_error(code);
+                error = is_antivirus_code(code) ? antivirus_error(file.path) : "Couldn't replace " + file.path + ": " + system_error(code);
                 if (code == ERROR_ACCESS_DENIED)
                     error += " Run the launcher as administrator, or close whatever has the file open.";
                 return false;
@@ -1210,7 +1240,7 @@ namespace content {
                 if (it == needed.end())
                     continue;
                 meter.set_file(entry.file->path);
-                if (!download_part(data.base_url, piece, temp / (piece.sha256 + ".bin"), meter, cancel, error))
+                if (!download_part(data.base_url, piece, entry.file->path, temp / (piece.sha256 + ".bin"), meter, cancel, error))
                     return false;
                 needed.erase(it);
             }
@@ -1287,7 +1317,7 @@ namespace content {
         std::vector<part_source> sources;
         for (const auto& piece : file.parts) {
             fs::path dest = temp / (piece.sha256 + ".bin");
-            if (!download_part(current.data.base_url, piece, dest, meter, cancel, error))
+            if (!download_part(current.data.base_url, piece, "Shield_Launcher.exe", dest, meter, cancel, error))
                 return false;
             sources.push_back({ dest, 0 });
         }
@@ -1310,13 +1340,62 @@ namespace content {
             return false;
         }
         if (!MoveFileExW(fresh.c_str(), exe.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-            error = "Couldn't put the new launcher in place: " + system_error(GetLastError());
+            DWORD code = GetLastError();
+            error = is_antivirus_code(code) ? antivirus_error("Shield_Launcher.exe") : "Couldn't put the new launcher in place: " + system_error(code);
             MoveFileExW(old.c_str(), exe.c_str(), MOVEFILE_REPLACE_EXISTING);
             return false;
         }
 
         fs::remove_all(temp, ec);
         logger::write(logger::LOG_LEVEL_INFO, logger::LOG_LABEL_UPDATE, "[CONTENT] launcher updated to %s", current.data.launcher_version.c_str());
+        return true;
+    }
+
+    bool extract_file(const fs::path& zip, const std::string& name, const fs::path& dest, std::string& error) {
+        const std::string zip_name = to_utf8(zip.filename());
+        std::vector<uint8_t> data;
+        if (!read_bytes(zip, data)) {
+            error = "Couldn't read " + zip_name + ".";
+            return false;
+        }
+
+        std::vector<zip_item> items;
+        std::vector<uint8_t> bytes;
+        bool good = zip_items(data, items, error);
+        auto item = std::find_if(items.begin(), items.end(), [&](const zip_item& entry) { return entry.name == name; });
+        if (!good || item == items.end() || !zip_read(data, *item, bytes, error)) {
+            logger::write(logger::LOG_LEVEL_WARN, logger::LOG_LABEL_UPDATE, "[CONTENT] %s: %s", zip_name.c_str(), good && item == items.end() ? "file not in it" : error.c_str());
+            error = zip_name + " is damaged. Press Verify files, then try again.";
+            return false;
+        }
+
+        fs::path fresh = dest;
+        fresh += ".new";
+        std::error_code ec;
+        {
+            std::ofstream out(fresh, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            out.close();
+            if (!out.good()) {
+                error = "Couldn't write " + name + ". Check the free disk space, or run the launcher as administrator.";
+                fs::remove(fresh, ec);
+                return false;
+            }
+        }
+
+        if (file_crc(fresh) != item->crc) {
+            error = antivirus_error(name);
+            fs::remove(fresh, ec);
+            return false;
+        }
+
+        if (!MoveFileExW(fresh.c_str(), dest.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            DWORD code = GetLastError();
+            error = is_antivirus_code(code) ? antivirus_error(name)
+                : "Couldn't replace " + name + ": " + system_error(code) + " Close the game, or run the launcher as administrator.";
+            fs::remove(fresh, ec);
+            return false;
+        }
         return true;
     }
 

@@ -229,6 +229,9 @@ def api_json(path, use_gh):
             return None
         fail("couldn't read %s: %s" % (path, error))
     except OSError as error:
+        # python can fail where gh doesn't: it trusts the Windows certificate store, expired ones included
+        if shutil.which("gh"):
+            return api_json(path, True)
         fail("couldn't read %s: %s" % (path, error))
 
 
@@ -272,13 +275,31 @@ def file_sha256(path):
     return digest.hexdigest()
 
 
-def live_manifest(repo, tag):
-    try:
+def live_manifest(repo, tag, required=True):
+    """the published manifest, None when there isn't one; an unreadable one stops, it isn't the same as none
+    (required=False: None for that too)"""
+    error = ""
+    if shutil.which("gh"):
+        result = subprocess.run(["gh", "release", "download", tag, "-R", repo, "--pattern", "manifest.json", "--output", "-"], capture_output=True)
+        if result.returncode == 0:
+            return json.loads(result.stdout)
+        error = result.stderr.decode(errors="replace").strip()
+        if "release not found" in error or "no assets match" in error:
+            return None
+    else:
         url = "https://github.com/%s/releases/download/%s/manifest.json" % (repo, tag)
-        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "shield-publish-content"}), timeout=20) as response:
-            return json.load(response)
-    except Exception:
-        return None
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "shield-publish-content"}), timeout=20) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as problem:
+            if problem.code == 404:
+                return None
+            error = str(problem)
+        except OSError as problem:
+            error = str(problem)
+    if required:
+        fail("couldn't read the published manifest.json, nothing was changed:\n" + error)
+    return None
 
 
 def manifest_parts(manifest):
@@ -490,14 +511,14 @@ def main(argv=None, note=""):
 
         live = None
         for _ in range(6):
-            live = live_manifest(repo, tag)
+            live = live_manifest(repo, tag, required=False)
             if live and live.get("version") == manifest["version"]:
                 break
             time.sleep(RETRY_SECONDS / 2)
         if live and live.get("version") == manifest["version"]:
             print("\npublished content %s, it's live" % manifest["version"])
         else:
-            print("\nuploaded content %s, but the download link doesn't show it yet: check it in a minute" % manifest["version"])
+            print("\nuploaded content %s, but the release doesn't show it yet: check it in a minute" % manifest["version"])
 
     if args.prune:
         # without the previous manifest, a player mid-download could still need any part
